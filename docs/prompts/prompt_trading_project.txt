@@ -1,0 +1,259 @@
+Eres un arquitecto de software senior. Diseña e implementa un sistema de trading 
+y predicción de mercados llamado DataAxis con las siguientes 
+especificaciones técnicas:
+
+---
+
+## VISIÓN GENERAL
+
+Sistema multi-plataforma de observabilidad de mercados, gestión de bots de trading 
+automatizados y backtesting de estrategias. Arquitectura web-first con preparación 
+explícita para expansión móvil futura.
+
+---
+
+## PLATAFORMAS A INTEGRAR (Phase 1)
+
+Conectores prioritarios (implementar primero):
+- Binance (crypto spot + futures)
+- Polymarket (prediction markets)
+- TradingView (webhooks + Pine Script alerts)
+- Kraken (crypto spot)
+
+Conectores secundarios (estructura lista, implementación Phase 2):
+- Coinbase, Bybit, dYdX, Kalshi, Manifold Markets
+
+Requisitos por conector:
+- Soporte de múltiples cuentas por plataforma (multi-account)
+- Conexión manual activable/desactivable por el usuario
+- Credenciales cifradas en base de datos (nunca en texto plano)
+- Estado de conexión en tiempo real (conectado / error / desconectado)
+- Rate limiting respetado por conector
+
+---
+
+## MÓDULOS DEL SISTEMA
+
+### 1. MÓDULO DE OBSERVABILIDAD (Dashboard principal)
+- Feed en tiempo real: tendencias, grandes órdenes (whale detection), 
+  volumen inusual, movimientos de precio significativos
+- Filtros por plataforma, activo, rango de tiempo
+- Alertas configurables por umbral (precio, volumen, % cambio)
+- Widgets arrastrables y configurables por el usuario
+- Si una estrategia está activa en modo observabilidad, el dashboard
+  muestra sus señales en tiempo real sin ejecutar órdenes
+
+### 2. MÓDULO DE BOTS
+- Creación de bots asignados a: criptomoneda / evento / apuesta específica
+- Modos: REAL (activos reales) y SIMULADO (paper trading)
+- Cada bot puede tener una o múltiples estrategias asignadas simultáneamente
+- Modo de agregación por bot (ver Strategy Engine):
+    CONSENSUS — actúa solo si todas las estrategias coinciden en dirección
+    ANY       — actúa si al menos una estrategia da señal
+    WEIGHTED  — actúa si el score promedio supera el umbral configurado
+- Estados: activo / pausado / detenido / error
+- Log de cada acción ejecutada por el bot con timestamp
+- Límites de seguridad configurables: max loss diario, max operaciones/hora
+
+### 3. MÓDULO DE ESTRATEGIAS + STRATEGY ENGINE
+Este es el módulo central. Permite al usuario subir archivos .py con estrategias
+personalizadas. El sistema las reconoce, valida y registra automáticamente.
+
+#### 3.1 Contrato mínimo de una estrategia válida
+Toda estrategia debe cumplir este contrato para ser aceptada por DataAxis:
+
+  FUNCIÓN DE ENTRADA (una de las dos):
+    get_signal(session)  → retorna Signal | None       (estilo BTC/Binance)
+    get_signals(session) → retorna list[Signal]        (estilo Polymarket)
+
+  CAMPOS OBLIGATORIOS en el objeto Signal:
+    strategy:  str    # nombre identificador de la estrategia
+    direction: str    # "LONG" | "SHORT" | "NONE"  o  "YES" | "NO" | "NONE"
+    reason:    str    # explicación legible de la señal
+
+  CAMPOS OPCIONALES que el sistema aprovecha si existen:
+    score:        float   # prioridad 0-100 (si ausente, se asigna automático)
+    price:        float   # precio de entrada (BTC/Binance)
+    current_prob: float   # probabilidad actual (Polymarket)
+    market_id:    str     # ID del mercado en Polymarket
+
+  NOTA: Si la estrategia no incluye campo score, el StrategyLoader
+  asigna score=75.0 cuando direction != "NONE", score=0.0 cuando "NONE".
+
+#### 3.2 StrategyLoader (al subir el archivo .py)
+Flujo de carga cuando el usuario sube un archivo desde el panel web:
+
+  1. Guardar archivo en /strategies/uploads/{user_id}/{filename}
+  2. Importar dinámicamente con importlib
+  3. Detectar si tiene get_signal o get_signals
+  4. Ejecutar dry-run en sandbox (sin llamadas reales a APIs externas):
+       - Mockear aiohttp.ClientSession con respuestas ficticias válidas
+       - Verificar que el resultado tenga direction y strategy
+       - Detectar imports prohibidos (os.system, subprocess, eval, exec)
+       - Tiempo máximo de validación: 10 segundos
+  5. Si pasa validación: registrar en BD con metadata completa
+  6. Si falla: devolver error descriptivo al usuario con línea exacta del error
+
+  Metadata guardada en strategy_registry:
+    id, name, filename, filepath,
+    entry_function,     -- "get_signal" | "get_signals"
+    direction_type,     -- "LONG_SHORT" | "YES_NO"
+    markets,            -- ["binance", "polymarket", "both"]
+    has_score,          -- bool
+    uploaded_at, user_id, is_active
+
+#### 3.3 StrategyRunner (al ejecutar)
+Ejecuta cualquier estrategia registrada de forma uniforme:
+
+  async def run_strategy(strategy_id, session):
+      meta   = db.get_strategy(strategy_id)
+      module = importlib.load(meta.filepath)
+      
+      if meta.entry_function == "get_signal":
+          result  = await module.get_signal(session)
+          signals = [result] if result else []
+      else:
+          signals = await module.get_signals(session)
+      
+      # Normalizar score si la estrategia no lo provee
+      for s in signals:
+          if not hasattr(s, 'score'):
+              s.score = 75.0 if s.direction != "NONE" else 0.0
+      
+      return signals
+
+#### 3.4 StrategyAggregator (para bots con múltiples estrategias)
+Cuando un bot tiene más de una estrategia asignada:
+
+  Modo CONSENSUS:
+    Actúa solo si TODAS las estrategias activas dan señal en la misma dirección.
+    Ejemplo: [LONG, LONG, NONE] → NO ACTÚA
+             [LONG, LONG, LONG] → ACTÚA LONG
+
+  Modo ANY:
+    Actúa si AL MENOS UNA estrategia da señal distinta de NONE.
+    Usa la señal con mayor score como referencia.
+
+  Modo WEIGHTED:
+    Calcula el score promedio de todas las señales activas.
+    Actúa si el promedio supera el umbral definido por el usuario (default: 65).
+    Ejemplo: scores [72, 68, 0] → promedio 46.7 → NO ACTÚA (umbral 65)
+             scores [72, 68, 71] → promedio 70.3 → ACTÚA
+
+#### 3.5 Versionado de estrategias
+- Cada vez que se sube una nueva versión del mismo archivo, se guarda como versión
+- El usuario puede revertir a una versión anterior desde el panel
+- Los bots activos siguen usando la versión asignada hasta que el usuario cambie
+
+### 4. MÓDULO DE ESTADÍSTICAS Y BACKTESTING
+- Asignación de estrategias a períodos históricos para análisis
+- Métricas por estrategia: win rate, loss rate, profit factor, 
+  max drawdown, sharpe ratio
+- Comparación de estrategias side-by-side
+- Las estadísticas corren indefinidamente mientras la estrategia esté activa
+- Exportación de resultados a CSV/PDF
+
+---
+
+## ARQUITECTURA TÉCNICA
+
+### Backend
+- Python (FastAPI) — API REST + WebSockets para datos en tiempo real
+- PostgreSQL + TimescaleDB — datos de series temporales y configuración
+- Redis — caché, colas de mensajes, estado de bots en tiempo real
+- Celery — tareas asíncronas (bots, backtesting, alertas)
+
+### Frontend
+- React + TypeScript — panel web en navegador
+- TailwindCSS — UI dark theme estilo terminal/Bloomberg
+- Recharts o TradingView Lightweight Charts — visualización de datos
+- WebSockets nativos — actualizaciones en tiempo real sin polling
+
+### Estructura de carpetas
+/project-root
+  /backend
+    /api              # endpoints REST
+    /connectors       # un archivo por plataforma
+    /strategies
+      /engine         # StrategyLoader, StrategyRunner, StrategyAggregator
+      /uploads        # archivos .py subidos por el usuario
+      /sandbox        # entorno de validación aislado
+    /bots             # lógica de ejecución de bots
+    /backtesting      # motor de simulación
+    /models           # modelos de base de datos
+    /tests            # tests unitarios por módulo
+  /frontend
+    /components
+    /pages
+    /hooks
+    /services         # llamadas a API
+  /docs               # documentación técnica
+  /scripts            # migraciones, seeds, utilidades
+
+### Escalabilidad
+- Cada conector de plataforma es un módulo independiente con interfaz común
+- Para agregar una nueva plataforma: crear archivo en /connectors 
+  implementando BaseConnector (fetch_data, place_order, get_balance, subscribe)
+- Para agregar una nueva estrategia: subir el archivo .py desde el panel web.
+  El sistema la reconoce automáticamente si cumple el contrato mínimo.
+- Feature flags para activar/desactivar módulos sin redeploy
+
+---
+
+## ESTÁNDARES DE CALIDAD
+
+### Testing
+- Test unitario obligatorio por cada función crítica (bots, estrategias, conectores)
+- Test de integración por cada conector de plataforma
+- Test específico del StrategyLoader: subir archivo válido, archivo sin contrato,
+  archivo con imports prohibidos, archivo que lanza excepción
+- Coverage mínimo: 80%
+- Usar pytest (backend) y Jest (frontend)
+
+### Comentarios en código
+Cada bloque de lógica debe incluir este header:
+
+/**
+ * @date        YYYY-MM-DD HH:MM
+ * @area        [módulo: connector | bot | strategy | backtesting | api]
+ * @reason      [por qué existe este código]
+ * @summary     [qué hace en términos generales]
+ * @author      [iniciales o nombre]
+ */
+
+### Seguridad
+- Credenciales de plataformas cifradas con AES-256
+- Autenticación JWT para el panel web
+- Variables de entorno en .env (nunca hardcodeadas)
+- Logs de auditoría para todas las operaciones de bots reales
+- Archivos .py subidos ejecutados únicamente en sandbox aislado
+- Imports prohibidos bloqueados antes de ejecución: os.system, subprocess,
+  eval, exec, __import__, open (escritura), socket directo
+
+---
+
+## PREPARACIÓN MÓVIL (futura — Phase 3)
+- API REST diseñada desde el inicio como mobile-ready
+- Endpoints documentados con OpenAPI/Swagger
+- Separación clara entre lógica de negocio y capa de presentación
+- Nota en README indicando: "Mobile app planned for Phase 3 (React Native)"
+
+---
+
+## ENTREGABLES FASE 1
+
+1. Estructura completa del proyecto con carpetas y archivos base
+2. BaseConnector implementado + conector Binance funcional
+3. Strategy Engine completo:
+     - StrategyLoader con validación y sandbox
+     - StrategyRunner con normalización de score
+     - StrategyAggregator con los 3 modos (CONSENSUS, ANY, WEIGHTED)
+     - Endpoint POST /strategies/upload para subir archivos .py
+4. CRUD de estrategias con validación
+5. Motor de backtesting básico (sin bots reales aún)
+6. Panel web con dashboard de observabilidad (datos Binance)
+7. Tests unitarios para los módulos anteriores
+8. README con instrucciones de instalación y arquitectura
+
+Empieza por la estructura de carpetas y el BaseConnector.
+Pregúntame si algo no está claro antes de implementar.

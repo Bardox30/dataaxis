@@ -1,0 +1,22 @@
+# Secretos: el .env tiene la clave privada de la wallet y SECRET_KEY
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[oc]
+.venv/
+venv/
+.pytest_cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Estrategias subidas por los usuarios (se guardan en disco, no en el repo)
+backend/strategies/uploads/*
+!backend/strategies/uploads/.gitkeep
+
+# Logs
+*.log

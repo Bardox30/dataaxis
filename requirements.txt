@@ -1,0 +1,33 @@
+# ── Web framework ─────────────────────────────────────────────────────────────
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+python-multipart>=0.0.9       # file uploads
+
+# ── Config + validation ────────────────────────────────────────────────────────
+pydantic[email]>=2.7.0    # email-validator requerido para EmailStr
+pydantic-settings>=2.2.0
+
+# ── Database ───────────────────────────────────────────────────────────────────
+sqlalchemy[asyncio]>=2.0.0
+asyncpg>=0.29.0
+alembic>=1.13.0
+
+# ── Cache / queues ─────────────────────────────────────────────────────────────
+redis>=5.0.0
+celery>=5.3.0
+
+# ── HTTP + WebSocket ───────────────────────────────────────────────────────────
+aiohttp>=3.9.0
+
+# ── Conectores de plataforma ───────────────────────────────────────────────────
+py-clob-client>=0.34.0    # Polymarket CLOB (EIP-712 order signing)
+
+# ── Crypto / Auth ─────────────────────────────────────────────────────────────
+cryptography>=42.0.0
+python-jose[cryptography]>=3.3.0  # JWT encode/decode
+# passlib[bcrypt]>=1.7.4           # alternativa a PBKDF2 si se instala en prod
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+pytest>=8.2.0
+pytest-asyncio>=0.23.0
+aioresponses>=0.7.6
